@@ -105,15 +105,22 @@ namespace dxvk {
     // A car-fixed light pool moves against the road it lights, and RR's history smears it (softer, dimmer, less grain); the higher the value, the more it reads the raw 1-3 samples (sharper, grainier).
     RTX_OPTION("rtx.rayreconstruction", float, headlampFootprintStrength, 0.0f, "Headlamp footprint: the disocclusion value (log-interpolated) given to surfaces lit by the car lamps; <= 1 = off, 10000 = full history reset. Needs enableDisocclusionMaskBlur = False.");
     RTX_OPTION("rtx.rayreconstruction", float, headlampFootprintMinIrradiance, 0.5f, "Headlamp footprint reach: a lamp's irradiance on a surface square to its beam, luminance x pi r^2 x cone shaping / d^2 (radiance units of the lamp); the footprint fades from 0 at half this to full at twice it.");
+    // [nfs2se 0051] The lamp gain (research/image-stability-capi.md 33).  A car-fixed light pool slides over the road it lights, so DLSS-RR's history of a road point is always the light of an earlier frame.  The colour
+    // is divided by a smooth analytic gain, 1 + (the lamps' irradiance on the road plane) / this value, before DLSS-RR and multiplied by the same gain at output resolution after it: the history then holds the road, not the
+    // moving light.  No light is added or removed.  Best value = the irradiance the rest of the scene gives the road, in the units of headlampFootprintMinIrradiance with the road's own cosine.
+    RTX_OPTION("rtx.rayreconstruction", float, headlampGainReference, 0.0f, "Headlamp gain around DLSS-RR: the reference irradiance (the scene's light on the road without the car lamps); 0 = off. The colour is divided by 1 + lamp irradiance / reference before DLSS-RR and multiplied back after it.");
 
   private:
     void initializeRayReconstruction(Rc<DxvkContext> pRenderContext);
+    bool updateHeadlampGain(Rc<RtxContext> ctx); // [nfs2se 0051] fills m_headlampGainConstants; false = no gain this frame
+    void dispatchHeadlampGain(Rc<RtxContext> ctx, const Rc<DxvkImageView>& color, bool multiply); // [nfs2se 0051]
 
     bool                        m_biasCurrentColorEnabled = true;
     RayReconstructionModel      m_prevModel;
     bool                        m_prevEnableTransformerModelD;
 
     Rc<DxvkBuffer> m_constants;
+    Rc<DxvkBuffer> m_headlampGainConstants; // [nfs2se 0051]
     std::unique_ptr<NGXRayReconstructionContext> m_rayReconstructionContext;
   };
 } // namespace dxvk

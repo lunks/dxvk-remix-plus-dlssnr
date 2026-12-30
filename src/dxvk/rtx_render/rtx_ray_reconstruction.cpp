@@ -41,6 +41,8 @@
 #include "rtx_ngx_wrapper.h"
 
 #include "rtx_shaders/prepare_ray_reconstruction.h"
+#include "rtx_shaders/headlamp_gain.h" // [nfs2se 0051]
+#include "rtx/pass/ray_reconstruction/headlamp_gain.h" // [nfs2se 0051]
 #include "rtx_shader_manager.h"
 #include "rtx_ray_reconstruction.h"
 #include "rtx_restir_gi_rayquery.h"
@@ -86,6 +88,18 @@ namespace dxvk {
 
         END_PARAMETER()
     };
+
+    // [nfs2se 0051]
+    class HeadlampGainShader : public ManagedShader {
+      SHADER_SOURCE(HeadlampGainShader, VK_SHADER_STAGE_COMPUTE_BIT, headlamp_gain)
+
+      PUSH_CONSTANTS(HeadlampGainPush)
+
+      BEGIN_PARAMETER()
+        CONSTANT_BUFFER(HEADLAMP_GAIN_CONSTANTS_INPUT)
+        RW_TEXTURE2D(HEADLAMP_GAIN_COLOR_INPUT_OUTPUT)
+      END_PARAMETER()
+    };
   }
 
   DxvkRayReconstruction::DxvkRayReconstruction(DxvkDevice* device)
@@ -99,6 +113,8 @@ namespace dxvk {
     info.access = VK_ACCESS_TRANSFER_WRITE_BIT;
     info.size = sizeof(RayReconstructionArgs);
     m_constants = device->createBuffer(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXBuffer, "DLSS-RR constant buffer");
+    info.size = sizeof(HeadlampGainArgs); // [nfs2se 0051]
+    m_headlampGainConstants = device->createBuffer(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, DxvkMemoryStats::Category::RTXBuffer, "Headlamp gain constant buffer");
   }
 
   void DxvkRayReconstruction::prewarmShaders(DxvkPipelineManager& pipelineManager) const {
@@ -107,6 +123,7 @@ namespace dxvk {
     }
 
     PrepareRayReconstructionShader::getShader();
+    HeadlampGainShader::getShader(); // [nfs2se 0051]
   }
 
   bool DxvkRayReconstruction::supportsRayReconstruction() const {
@@ -132,6 +149,107 @@ namespace dxvk {
 
   bool DxvkRayReconstruction::denoiseSecondarySignalWithExternalDenoiser() const {
     return useRayReconstruction() && !enableNRDForTraining() && preprocessSecondarySignal();
+  }
+
+  // [nfs2se 0051]
+  bool DxvkRayReconstruction::updateHeadlampGain(Rc<RtxContext> ctx) {
+    // shortcut: the lamp's height above the road and the beam's dip below it are the car mods' own numbers (1 unit = 1 m), measure the road from the G-buffer when a car carries its lamps elsewhere.
+    // A wrong plane only leaves some lag; the gain cancels whatever it is.
+    constexpr float kLampHeight = 0.57f;
+    constexpr float kBeamDip = 0.01745f; // 1 degree
+    constexpr float kMaxGain = 64.0f;
+    constexpr float kMinLampSpacing = 0.2f;
+
+    const float reference = headlampGainReference();
+    HeadlampGainArgs args = { };
+
+    if (reference > 0.0f) {
+      SceneManager& sceneManager = device()->getCommon()->getSceneManager();
+      const RtCamera& camera = sceneManager.getCamera();
+      const Vector3 cameraPosition = camera.getPosition();
+      const Vector3 cameraUp = camera.getUp();
+
+      std::vector<LightManager::HeadlampInfo> lamps;
+      sceneManager.getLightManager().collectHeadlamps(lamps);
+
+      for (const LightManager::HeadlampInfo& lamp : lamps) {
+        if (args.lampCount == HEADLAMP_GAIN_MAX_LAMPS) {
+          break;
+        }
+        // The car's sideways axis: from this lamp to the farthest lamp of the same car (the handle without its lamp index)
+        Vector3 across(0.0f, 0.0f, 0.0f);
+        for (const LightManager::HeadlampInfo& other : lamps) {
+          const Vector3 offset = other.position - lamp.position;
+          if ((other.handle >> 8) == (lamp.handle >> 8) && lengthSqr(offset) > lengthSqr(across)) {
+            across = offset;
+          }
+        }
+        const Vector3 beamUp = cross(lamp.axis, across);
+        if (length(across) < kMinLampSpacing || length(beamUp) < 0.5f * length(across)) {
+          continue; // no road plane from this lamp alone: it stays with DLSS-RR as before
+        }
+        const Vector3 axis = normalize(lamp.axis);
+        const Vector3 upright = normalize(beamUp) * (dot(beamUp, cameraUp) < 0.0f ? -1.0f : 1.0f);
+        const Vector3 roadUp = normalize(upright - axis * kBeamDip);
+
+        HeadlampGainLamp& out = args.lamps[args.lampCount++];
+        out.positionRadius = vec4(vec3(lamp.position - cameraPosition), lamp.radius);
+        out.axisCosCone = vec4(vec3(axis), lamp.cosCone);
+        out.softnessFocusLuminance = vec4(lamp.softness, lamp.focus, lamp.luminance, 0.0f);
+        out.roadUpHeight = vec4(vec3(roadUp), kLampHeight);
+      }
+
+      // The view ray of a screen UV (top left origin), as cameraScreenUVToDirection has it: linear in the UV before its normalisation
+      for (uint32_t i = 0; i < 2; ++i) {
+        const Matrix4d& projectionToView = i == 0 ? camera.getProjectionToViewJittered() : camera.getProjectionToView();
+        const auto ray = [&](double ndcX, double ndcY) {
+          const Vector4d view = projectionToView * Vector4d(ndcX, ndcY, 1.0, 1.0);
+          const Vector4d world = camera.getViewToWorld() * Vector4d(view.x, view.y, view.z, 0.0);
+          return Vector3(float(world.x), float(world.y), float(world.z));
+        };
+        const Vector3 origin = ray(-1.0, 1.0);
+        args.rayOrigin[i] = vec4(vec3(origin), 0.0f);
+        args.rayDx[i] = vec4(vec3(ray(1.0, 1.0) - origin), 0.0f);
+        args.rayDy[i] = vec4(vec3(ray(-1.0, -1.0) - origin), 0.0f);
+      }
+      args.reference = reference;
+      args.maxGain = kMaxGain;
+    }
+
+    static float sLastReference = -1.0f;
+    static uint32_t sLastCount = ~0u;
+    if (reference != sLastReference || args.lampCount != sLastCount) {
+      sLastReference = reference;
+      sLastCount = args.lampCount;
+      Logger::info(str::format("[nfs2se lampgain] rtx.rayreconstruction.headlampGainReference ", reference, " (0 = off), ", args.lampCount, " lamp(s) with a road plane",
+                               args.lampCount ? str::format(", max gain ", kMaxGain, ", first lamp road up ", args.lamps[0].roadUpHeight.x, " ", args.lamps[0].roadUpHeight.y, " ", args.lamps[0].roadUpHeight.z,
+                                                            " height ", kLampHeight, " luminance ", args.lamps[0].softnessFocusLuminance.z) : std::string()));
+    }
+
+    if (args.lampCount == 0) {
+      return false;
+    }
+    ctx->updateBuffer(m_headlampGainConstants, 0, sizeof(args), &args);
+    ctx->getCommandList()->trackResource<DxvkAccess::Read>(m_headlampGainConstants);
+    return true;
+  }
+
+  // [nfs2se 0051]
+  void DxvkRayReconstruction::dispatchHeadlampGain(Rc<RtxContext> ctx, const Rc<DxvkImageView>& color, bool multiply) {
+    ScopedGpuProfileZone(ctx, "Headlamp Gain");
+    const VkExtent3D extent = color->imageInfo().extent;
+
+    HeadlampGainPush push = { };
+    push.imageSize = { extent.width, extent.height };
+    push.multiply = multiply ? 1 : 0;
+
+    ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, HeadlampGainShader::getShader());
+    ctx->pushConstants(0, sizeof(push), &push);
+    ctx->bindResourceBuffer(HEADLAMP_GAIN_CONSTANTS_INPUT, DxvkBufferSlice(m_headlampGainConstants, 0, m_headlampGainConstants->info().size));
+    ctx->bindResourceView(HEADLAMP_GAIN_COLOR_INPUT_OUTPUT, color, nullptr);
+
+    const VkExtent3D workgroups = util::computeBlockCount(extent, VkExtent3D { HEADLAMP_GAIN_TILE_SIZE, HEADLAMP_GAIN_TILE_SIZE, 1 });
+    ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
   }
 
   void DxvkRayReconstruction::dispatch(
@@ -261,6 +379,15 @@ namespace dxvk {
       ctx->bindShader(VK_SHADER_STAGE_COMPUTE_BIT, PrepareRayReconstructionShader::getShader());
 
       ctx->dispatch(workgroups.width, workgroups.height, workgroups.depth);
+    }
+
+    // [nfs2se 0051] take the lamps' gain out of everything DLSS-RR blends: the colour and the layer it adds on top
+    const bool headlampGain = updateHeadlampGain(ctx);
+    if (headlampGain) {
+      dispatchHeadlampGain(ctx, rtOutput.m_compositeOutput.view(Resources::AccessType::ReadWrite), false);
+      if (getParticleBufferMode() == RayReconstructionParticleBufferMode::RayReconstructionUpscaling) {
+        dispatchHeadlampGain(ctx, rtOutput.m_rayReconstructionParticleBuffer.view, false);
+      }
     }
 
     {
@@ -395,6 +522,11 @@ namespace dxvk {
         ctx->getCommandList()->trackResource<DxvkAccess::Write>(output->image());
       }
       barriers.recordCommands(ctx->getCommandList());
+    }
+
+    // [nfs2se 0051] and put it back, at output resolution
+    if (headlampGain) {
+      dispatchHeadlampGain(ctx, rtOutput.m_finalOutput.view(Resources::AccessType::ReadWrite), true);
     }
   }
 
